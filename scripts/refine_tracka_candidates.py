@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import extract_medcat_candidates as base
+from assertion_rule_parameters import resolve as resolve_rules, explicit_past_procedure, distinct_action_boundary
 
 
 TARGET_ACTIONS = {"keep_candidate", "review_candidate", "value_parse"}
@@ -1091,6 +1092,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--disable-anchor-rescue", action="store_true")
     parser.add_argument("--disable-assertion-judge", action="store_true")
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--context-policy", choices=["legacy", "mention_v1"], default="legacy")
     return parser.parse_args()
 
 
@@ -1128,6 +1130,18 @@ def chmod_private(path: Path) -> None:
         pass
 
 
+def canonical_note_id(row: dict[str, Any], *, candidate: bool = False) -> str:
+    # Positional indexes are fallbacks, never aliases for a different note's ID.
+    fields = ("row_id", "ROW_ID", "note_row_id", "note_id", "synthetic_note_id", "note_index")
+    if candidate:
+        fields = ("note_row_id", "row_id", "ROW_ID", "note_id", "synthetic_note_id", "note_index")
+    for field in fields:
+        value = row.get(field)
+        if value is not None and str(value) != "":
+            return str(value)
+    raise ValueError("Missing canonical note identifier")
+
+
 def load_notes(paths: Iterable[Path]) -> dict[str, dict[str, Any]]:
     notes: dict[str, dict[str, Any]] = {}
     for path in paths:
@@ -1137,14 +1151,7 @@ def load_notes(paths: Iterable[Path]) -> dict[str, dict[str, Any]]:
                     continue
                 row = json.loads(line)
                 text = str(row.get("text") or row.get("TEXT") or row.get("note_text") or "")
-                keys = [
-                    row.get("row_id"),
-                    row.get("note_id"),
-                    row.get("note_row_id"),
-                    row.get("note_index"),
-                    row.get("ROW_ID"),
-                    row.get("synthetic_note_id"),
-                ]
+                key = canonical_note_id(row)
                 meta = {
                     "text": text,
                     "subject_id": str(row.get("subject_id") or row.get("SUBJECT_ID") or ""),
@@ -1152,9 +1159,9 @@ def load_notes(paths: Iterable[Path]) -> dict[str, dict[str, Any]]:
                     "chartdate": str(row.get("chartdate") or row.get("CHARTDATE") or ""),
                     "category": str(row.get("category") or row.get("CATEGORY") or "unknown"),
                 }
-                for key in keys:
-                    if key is not None and str(key):
-                        notes[str(key)] = meta
+                if key in notes and notes[key] != meta:
+                    raise ValueError(f"Conflicting records for canonical note ID {key}")
+                notes[key] = meta
     return notes
 
 
@@ -1472,11 +1479,26 @@ def refine_qualitative_lab_result(row: dict[str, Any], note_text: str) -> tuple[
     return True, reason
 
 
-def refine_assertion(row: dict[str, Any], note_text: str) -> tuple[bool, str]:
+def refine_assertion(row: dict[str, Any], note_text: str, *, context_policy="legacy", rule_parameters=None) -> tuple[bool, str]:
+    rules = resolve_rules(rule_parameters)
     if row.get("filter_action") not in TARGET_ACTIONS:
         return False, ""
     if row.get("filter_action") == "value_parse":
         return False, ""
+    if context_policy == "mention_v1":
+        # Re-adjudicate after boundary changes using the same source-local engine.
+        from apply_assertion_scope_overlay import overlay_row
+        previous = row.get("assertion_status_preview") or "present"
+        updated, changed = overlay_row(row, note_text=note_text, context_policy=context_policy, rule_parameters=rules)
+        row.update(updated)
+        reason = updated["assertion_scope_overlay_reason"]
+        if changed:
+            row["tracka_assertion_previous"] = previous
+            row["tracka_assertion_reason"] = "tracka_shared_context:" + reason
+            row["tracka_assertion_changed"] = True
+        return changed, "tracka_shared_context:" + reason
+    if context_policy != "legacy":
+        raise ValueError("Unknown assertion context policy")
 
     span_key = norm(row.get("span"))
     category = row.get("concept_category_preview") or ""
@@ -1485,10 +1507,26 @@ def refine_assertion(row: dict[str, Any], note_text: str) -> tuple[bool, str]:
 
     old = row.get("assertion_status_preview") or "present"
     clause, rel_start, rel_end = same_clause(row, note_text)
+    if rules.ownership_policy != 'legacy' and category in {'procedure', 'medication_or_substance'}:
+        ownership = distinct_action_boundary(clause, rel_start, rel_end, str(row.get('span') or ''), rules)
+        if ownership:
+            clause = clause[:ownership['boundary']]
     before = clause[:rel_start]
     after = clause[rel_end:]
-    before_tail = before[-180:]
-    after_head = after[:160]
+    before_tail = before[-rules.refiner_left:]
+    after_head = after[:rules.refiner_right]
+
+    temporal = explicit_past_procedure(clause, rel_start, rel_end, category, rules)
+    if temporal:
+        new, reason = temporal
+        if new == old:
+            return False, reason
+        row['tracka_assertion_previous'] = old
+        row['assertion_status_preview'] = new
+        row['tracka_assertion_reason'] = reason
+        row['tracka_assertion_changed'] = True
+        row['reason_codes'] = sorted(set([*(row.get('reason_codes') or []), reason]))
+        return True, reason
 
     new = ""
     reason = ""
@@ -2032,7 +2070,7 @@ def process_note(note_id):
             if value_changed:
                 summary["value_changes"][value_reason] += 1
             if not args.disable_assertion_judge:
-                changed, reason = refine_assertion(out, note_text)
+                changed, reason = refine_assertion(out, note_text, context_policy=getattr(args, "context_policy", "legacy"))
                 if changed:
                     summary["assertion_changes"][reason] += 1
             if not args.disable_strict_gate:
@@ -2048,6 +2086,13 @@ def process_note(note_id):
         summary["anchor_rescues"].update(rescue_counts)
         rows, abbrev_counts = add_parenthetical_abbrev_rows(note_id, notes[note_id], rows)
         summary["parenthetical_abbrev_rescues"].update(abbrev_counts)
+    if getattr(args, "context_policy", "legacy") == "mention_v1" and not args.disable_assertion_judge and note_meta:
+        # Newly rescued and split mentions must obey the same contract too.
+        for row in rows:
+            if row.get("assertion_context_policy") != "mention_v1":
+                changed, reason = refine_assertion(row, note_meta["text"], context_policy="mention_v1")
+                if changed:
+                    summary["assertion_changes"][reason] += 1
     rows.sort(key=lambda r: (row_start(r), row_end(r), str(r.get("span") or ""), str(r.get("concept_id") or "")))
     summary["output_rows"] = len(rows)
     if serialize:
@@ -2064,7 +2109,9 @@ def note_results(notes, input_paths, args, *, serialize=False):
                 for line in fh:
                     if line.strip():
                         row = json.loads(line)
-                        note_id = str(row.get("note_row_id") or row.get("row_id") or row.get("note_id") or "")
+                        note_id = canonical_note_id(row, candidate=True)
+                        if note_id not in notes:
+                            raise ValueError(f"Candidate has no matching source note: {note_id}")
                         rows_by_note[note_id].append(row)
     try:
         yield from ordered_note_results(process_note, iter(sorted(rows_by_note)),

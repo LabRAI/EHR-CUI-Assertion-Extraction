@@ -30,6 +30,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--notes-per-task", type=int, default=0, help="0 means auto split by worker count")
     parser.add_argument("--max-notes", type=int, default=0, help="0 means all notes in provided shards")
     parser.add_argument("--max-note-chars", type=int, default=7000)
+    parser.add_argument("--long-note-mode", choices=["truncate", "chunk"], default="truncate")
+    parser.add_argument("--chunk-overlap-chars", type=int, default=1000)
     parser.add_argument("--min-acc", type=float, default=0.0)
     parser.add_argument(
         "--output-mode",
@@ -156,6 +158,8 @@ def chmod_private(path: Path, mode: int = 0o600) -> None:
 
 def main() -> int:
     args = parse_args()
+    from note_chunking import validate_options
+    validate_options(args.long_note_mode, args.max_note_chars, args.chunk_overlap_chars)
     if not os.environ.get("SLURM_JOB_ID") and not args.allow_no_slurm:
         print("ERROR: run extraction through SLURM for restricted clinical data.", file=sys.stderr)
         print("Use --allow-no-slurm only for synthetic/local smoke tests.", file=sys.stderr)
@@ -176,6 +180,8 @@ def main() -> int:
         "workers": workers,
         "lazy_load_notes": True,
         "max_note_chars": int(args.max_note_chars),
+        "long_note_mode": args.long_note_mode,
+        "chunk_overlap_chars": int(args.chunk_overlap_chars),
         "output_mode": args.output_mode,
         "pre_umls_min_keep_score": float(args.pre_umls_min_keep_score),
         "gzip_compresslevel": int(args.gzip_compresslevel),
@@ -215,6 +221,10 @@ def main() -> int:
         str(workers),
         "--max-note-chars",
         str(args.max_note_chars),
+        "--long-note-mode",
+        args.long_note_mode,
+        "--chunk-overlap-chars",
+        str(args.chunk_overlap_chars),
         "--min-acc",
         str(args.min_acc),
         "--output-mode",

@@ -1,0 +1,9 @@
+{
+  "notes": ["/path/to/private/notes.jsonl.gz"],
+  "modelpack": "/path/to/licensed/medcat_modelpack.zip",
+  "cdb_path": "/path/to/licensed/medcat_modelpack/cdb",
+  "output_root": "/path/to/private/extraction_output",
+  "workers": 0,
+  "max_notes": 0,
+  "long_note_mode": "truncate"
+}

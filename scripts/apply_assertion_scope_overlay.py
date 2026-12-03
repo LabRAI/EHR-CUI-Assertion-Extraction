@@ -23,6 +23,9 @@ from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from typing import Any
+from mention_context import POLICIES, bind_mention, explicit_experiencer
+from assertion_rule_parameters import resolve as resolve_rules, explicit_past_procedure
+from assertion_rule_parameters import distinct_action_boundary
 
 
 TARGET_ACTIONS = {"keep_candidate", "review_candidate", "value_parse", "context_only", "reject_candidate"}
@@ -36,6 +39,9 @@ CLINICAL_CATEGORIES = {
     "social_history",
 }
 PRESENT_DEFAULT_CATEGORIES = CLINICAL_CATEGORIES - {"social_history"}
+ONGOING_TREATMENT_AFTER = re.compile(
+    r"^\s*[)\]]*\s*(?:is|are|remains?)\s+(?:(?:currently|actively)\s+(?:being\s+)?treated|"
+    r"being\s+(?:(?:currently|actively)\s+)?treated|under\s+(?:active|ongoing)\s+treatment)\b", re.I)
 
 NEG_BEFORE = re.compile(
     r"\b(?:no|none|denies?|denied|without|w/o|negative for|free of|no evidence of|"
@@ -115,6 +121,12 @@ UNCERTAIN_EXCLUSION = re.compile(
     r"not\s+ruled\s+out|to\s+be\s+ruled\s+out|rule\s+out)\b",
     re.I,
 )
+UNCERTAIN_EXCLUSION_SHARED = re.compile(
+    r"\b(?:(?:cannot|can\s+not|can't|could\s+not|couldn't|unable\s+to)\s+"
+    r"(?:(?:yet|fully|entirely|definitively)\s+)?(?:be\s+)?"
+    r"(?:(?:yet|fully|entirely|definitively)\s+)?(?:excluded?|ruled?\s+out)|"
+    r"not\s+(?:(?:yet|fully|entirely|definitively)\s+)?(?:excluded|ruled\s+out)|"
+    r"to\s+be\s+ruled\s+out|rule\s+out)\b", re.I)
 DEFINITE_PRESENT_CUE = re.compile(
     r"\b(?:consistent with|confirmed|diagnostic of|demonstrated|demonstrates|revealed|reveals|"
     r"showed|shows|identified|noted|seen|evidence of|secondary to)\b",
@@ -418,7 +430,8 @@ def target_in_condition_clause(clause: str, rel_start: int, rel_end: int) -> tup
     return True, clean(predicate), middle
 
 
-def target_in_conditioned_action(clause: str, rel_start: int, rel_end: int) -> tuple[bool, str]:
+def target_in_conditioned_action(clause: str, rel_start: int, rel_end: int, *, rule_parameters=None) -> tuple[bool, str]:
+    policy = resolve_rules(rule_parameters)
     before = clause[:rel_start]
     after = clause[rel_end:]
 
@@ -432,20 +445,28 @@ def target_in_conditioned_action(clause: str, rel_start: int, rel_end: int) -> t
 
     cond_after = CONDITION_CUE.search(after)
     if cond_after and condition_after_scopes_to_target(after[: cond_after.start()]):
-        if action_before_target(before[-90:]) or planned_before_target(before[-110:]):
+        if (action_before_target(before[-policy.frame_action_left:])
+                or planned_before_target(before[-policy.frame_action_plan_left:])):
             return True, "action_target_if_after"
 
     return False, ""
 
 
-def has_event_frame_status(text: str, span: str, category: str) -> tuple[str, str]:
+def has_event_frame_status(text: str, span: str, category: str, *, rule_parameters=None) -> tuple[str, str]:
+    policy = resolve_rules(rule_parameters)
     for occ in target_occurrences(text, span):
         start, end = occ.span()
         clause, rel_start, rel_end = clause_around(text, start, end)
         before = clause[:rel_start]
         after = clause[rel_end:]
 
-        in_condition, predicate, _middle = target_in_condition_clause(clause, rel_start, rel_end)
+        # These early-return branches have their own legacy windows. Keep them
+        # explicit so later-family controls cannot appear to govern this path.
+        left = 0 if policy.frame_condition_left is None else max(0, rel_start-policy.frame_condition_left)
+        right = len(clause) if policy.frame_condition_right is None else min(len(clause), rel_end+policy.frame_condition_right)
+        conditional_clause = clause[left:right]
+        in_condition, predicate, _middle = target_in_condition_clause(
+            conditional_clause, rel_start-left, rel_end-left)
         if in_condition:
             if IF_ANTECEDENT_PRESENT.search(predicate):
                 return "present", "if_condition_existing_state"
@@ -460,31 +481,34 @@ def has_event_frame_status(text: str, span: str, category: str) -> tuple[str, st
             return "conditional", "if_condition_generic"
 
         if is_disease_or_finding(category):
-            if DISEASE_UNCERTAIN_PENDING_AFTER.search(after[:100]):
+            if DISEASE_UNCERTAIN_PENDING_AFTER.search(after[:policy.frame_possible_right]):
                 return "possible", "disease_pending_uncertainty"
-            if re.search(r"\bconsider(?:ed)?\b", before[-90:], re.I) and not action_before_target(before[-90:]):
+            if (re.search(r"\bconsider(?:ed)?\b", before[-policy.frame_possible_left:], re.I)
+                    and not action_before_target(before[-policy.frame_possible_left:])):
                 return "possible", "disease_considered_uncertainty"
-            if POSSIBLE_CUE.search(before[-90:]) and cue_before_scopes_to_target(before[-90:]):
+            if (POSSIBLE_CUE.search(before[-policy.frame_possible_left:])
+                    and cue_before_scopes_to_target(before[-policy.frame_possible_left:])):
                 return "possible", "disease_local_uncertainty"
 
-        in_action, action_reason = target_in_conditioned_action(clause, rel_start, rel_end)
+        in_action, action_reason = target_in_conditioned_action(
+            conditional_clause, rel_start-left, rel_end-left, rule_parameters=policy)
         if in_action:
-            if is_disease_or_finding(category) and PENDING_CONDITION_CUE.search(after[:80]):
+            if is_disease_or_finding(category) and PENDING_CONDITION_CUE.search(after[:policy.frame_pending_right]):
                 return "possible", "disease_pending_uncertainty"
             return "conditional", action_reason
 
-        planned = planned_before_target(before[-140:])
+        planned = planned_before_target(before[-policy.frame_planned_left:])
         if planned and (category in {"procedure", "medication_or_substance"} or is_procedure_like(span, category)):
             return "hypothetical", "planned_action_before_target"
         if (category in {"procedure", "medication_or_substance"} or is_procedure_like(span, category)) and re.search(
             r"\b(?:ordered|scheduled|planned|pending|to be discussed|as outpatient)\b",
-            after[:90],
+            after[:policy.frame_planned_right],
             re.I,
         ):
             return "hypothetical", "planned_action_after_target"
         if category in {"disease_or_diagnosis", "finding"}:
-            eval_cue = EVALUATION_POSSIBLE_CUE.search(before[-120:])
-            if eval_cue and cue_before_scopes_to_target(before[-120:][eval_cue.end() :]):
+            eval_cue = EVALUATION_POSSIBLE_CUE.search(before[-policy.frame_evaluation_left:])
+            if eval_cue and cue_before_scopes_to_target(before[-policy.frame_evaluation_left:][eval_cue.end() :]):
                 return "possible", "disease_evaluation_frame"
     return "", "no_event_frame"
 
@@ -656,17 +680,18 @@ def neg_after_scopes_to_target(middle: str) -> bool:
     return cue_is_immediate_postmodifier(middle, max_chars=20)
 
 
-def has_uncertain_exclusion(text: str, span: str) -> tuple[bool, str]:
+def has_uncertain_exclusion(text: str, span: str, *, context_policy="legacy") -> tuple[bool, str]:
+    pattern = UNCERTAIN_EXCLUSION_SHARED if context_policy == "mention_v1" else UNCERTAIN_EXCLUSION
     for occ in target_occurrences(text, span):
         start, end = occ.span()
         before = text[max(0, start - 120) : start]
         after = text[end : min(len(text), end + 120)]
         before_clause = re.split(r"[.;\n]", before)[-1]
         after_clause = re.split(r"[.;\n]", after)[0]
-        cue = UNCERTAIN_EXCLUSION.search(before_clause)
+        cue = pattern.search(before_clause)
         if cue and cue_before_scopes_to_target(before_clause[cue.end() :]):
             return True, "uncertain_exclusion_before_target"
-        cue = UNCERTAIN_EXCLUSION.search(after_clause)
+        cue = pattern.search(after_clause)
         if cue and not has_enumeration_break(after_clause[: cue.start()]) and len(clean_between(after_clause[: cue.start()])) <= 60:
             return True, "uncertain_exclusion_after_target"
     return False, "no_uncertain_exclusion"
@@ -720,11 +745,12 @@ def has_negation(text: str, span: str, category: str = "") -> tuple[bool, str]:
     return False, "no_negation"
 
 
-def has_conditional(text: str, span: str, category: str = "") -> tuple[bool, str]:
+def has_conditional(text: str, span: str, category: str = "", *, rule_parameters=None) -> tuple[bool, str]:
+    rules = resolve_rules(rule_parameters)
     for occ in target_occurrences(text, span):
         start, end = occ.span()
-        before = text[max(0, start - 170) : start]
-        after = text[end : min(len(text), end + 130)]
+        before = text[max(0, start - rules.conditional_left) : start]
+        after = text[end : min(len(text), end + rules.conditional_right)]
         before_clause = re.split(r"[.;\n]", before)[-1]
         after_clause = re.split(r"[.;\n]", after)[0]
 
@@ -758,11 +784,12 @@ def has_conditional(text: str, span: str, category: str = "") -> tuple[bool, str
     return False, "no_conditional"
 
 
-def has_hypothetical(text: str, span: str) -> tuple[bool, str]:
+def has_hypothetical(text: str, span: str, *, rule_parameters=None) -> tuple[bool, str]:
+    rules = resolve_rules(rule_parameters)
     for occ in target_occurrences(text, span):
         start, end = occ.span()
-        before = text[max(0, start - 180) : start]
-        after = text[end : min(len(text), end + 120)]
+        before = text[max(0, start - rules.hypothetical_left) : start]
+        after = text[end : min(len(text), end + rules.hypothetical_right)]
         before_clause = re.split(r"[.;\n]", before)[-1]
         after_clause = re.split(r"[.;\n]", after)[0]
         cue = HYPOTHETICAL_CUE.search(before_clause)
@@ -774,11 +801,12 @@ def has_hypothetical(text: str, span: str) -> tuple[bool, str]:
     return False, "no_hypothetical"
 
 
-def has_possible(text: str, span: str, category: str = "") -> tuple[bool, str]:
+def has_possible(text: str, span: str, category: str = "", *, rule_parameters=None) -> tuple[bool, str]:
+    rules = resolve_rules(rule_parameters)
     for occ in target_occurrences(text, span):
         start, end = occ.span()
-        before = text[max(0, start - 160) : start]
-        after = text[end : min(len(text), end + 120)]
+        before = text[max(0, start - rules.possible_left) : start]
+        after = text[end : min(len(text), end + rules.possible_right)]
         before_clause = re.split(r"[.;\n]", before)[-1]
         after_clause = re.split(r"[.;\n]", after)[0]
         if category in {"disease_or_diagnosis", "finding"}:
@@ -794,11 +822,12 @@ def has_possible(text: str, span: str, category: str = "") -> tuple[bool, str]:
     return False, "no_possible"
 
 
-def has_if_antecedent_status(text: str, span: str, category: str) -> tuple[str, str]:
+def has_if_antecedent_status(text: str, span: str, category: str, *, rule_parameters=None) -> tuple[str, str]:
+    rules = resolve_rules(rule_parameters)
     for occ in target_occurrences(text, span):
         start, end = occ.span()
-        before = text[max(0, start - 130) : start]
-        after = text[end : min(len(text), end + 120)]
+        before = text[max(0, start - rules.antecedent_left) : start]
+        after = text[end : min(len(text), end + rules.antecedent_right)]
         before_clause = re.split(r"[.;\n]", before)[-1]
         after_clause = re.split(r"[,.;\n]", after)[0]
         cue = CONDITION_CUE.search(before_clause)
@@ -813,7 +842,8 @@ def has_if_antecedent_status(text: str, span: str, category: str) -> tuple[str, 
     return "", "no_if_antecedent"
 
 
-def has_historical(text: str, span: str, category: str) -> tuple[bool, str]:
+def has_historical(text: str, span: str, category: str, *, rule_parameters=None) -> tuple[bool, str]:
+    rules = resolve_rules(rule_parameters)
     span_key = norm(span)
     if span_key in CHRONIC_PRESENT_TERMS:
         explicit_only = True
@@ -821,8 +851,8 @@ def has_historical(text: str, span: str, category: str) -> tuple[bool, str]:
         explicit_only = False
     for occ in target_occurrences(text, span):
         start, end = occ.span()
-        before = text[max(0, start - 170) : start]
-        after = text[end : min(len(text), end + 80)]
+        before = text[max(0, start - rules.historical_left) : start]
+        after = text[end : min(len(text), end + rules.historical_right)]
         before_clause = re.split(r"[.;\n]", before)[-1]
         after_clause = re.split(r"[.;\n]", after)[0]
         target_is_event_or_procedure = is_procedure_like(span, category) or span_key in EVENT_HISTORY_TERMS
@@ -901,15 +931,55 @@ def choose_text(row: dict[str, Any], span: str) -> str:
     return evidence or context
 
 
-def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
+def infer_assertion(row: dict[str, Any], *, note_text=None, context_policy="legacy", rule_parameters=None) -> tuple[str, str]:
+    old = row.get("assertion_status_preview") or "present"
+    span = row.get("span") or row.get("pretty_name") or ""
+
+    if context_policy not in POLICIES:
+        raise ValueError("Unknown assertion context policy")
+    if context_policy == "mention_v1":
+        try:
+            text, _a, _b, _left = bind_mention(row, note_text)
+        except ValueError as exc:
+            return old, "shared_context_abstain:" + str(exc)
+    else:
+        text = choose_text(row, span)
+    return _infer_assertion_in_context(row, text, context_policy,
+                                       _b if context_policy == "mention_v1" else None, rule_parameters)
+
+
+def infer_assertion_in_bound_context(row: dict[str, Any], text: str, *, rule_parameters=None) -> tuple[str, str]:
+    """Use current semantics on an already bounded, source-aligned window."""
+    old = row.get("assertion_status_preview") or "present"
+    start, end = row.get("span_start"), row.get("span_end")
+    target = row.get("span") or ""
+    if (not isinstance(text, str) or type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= len(text) or clean(text[start:end]).casefold() != clean(target).casefold()):
+        return old, "shared_context_abstain:invalid_bound_context"
+    matches = target_occurrences(text, target)
+    if len(matches) != 1 or matches[0].span() != (start, end):
+        return old, "shared_context_abstain:repeated_or_unaligned_bound_mention"
+    # The caller selected sentence/event boundaries and distance limits already.
+    # Rebinding here would silently replace those experimental parameters.
+    return _infer_assertion_in_context(row, text, "mention_v1", end, rule_parameters)
+
+
+def _infer_assertion_in_context(row, text, context_policy, target_end, rule_parameters=None):
+    rules = resolve_rules(rule_parameters)
     old = row.get("assertion_status_preview") or "present"
     action = row.get("filter_action") or ""
     category = row.get("concept_category_preview") or row.get("concept_category") or ""
     span = row.get("span") or row.get("pretty_name") or ""
-
-    text = choose_text(row, span)
     if not text:
         return old, "missing_evidence_keep_old"
+
+    if (rules.ownership_policy != 'legacy' and action in TARGET_ACTIONS
+            and action != 'value_parse' and category in {'procedure', 'medication_or_substance'}):
+        occurrences = target_occurrences(text, span)
+        if len(occurrences) == 1:
+            ownership = distinct_action_boundary(text, *occurrences[0].span(), span, rules)
+            if ownership:
+                text = text[:ownership['boundary']]
 
     direct_social, direct_social_reason = direct_social_status(text, span, category)
     if direct_social:
@@ -924,10 +994,10 @@ def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
         return hist_present, hist_present_reason
 
     if action == "value_parse":
-        event_status, event_reason = has_event_frame_status(text, span, category)
+        event_status, event_reason = has_event_frame_status(text, span, category, rule_parameters=rule_parameters)
         if event_status and event_status != "present":
             return event_status, event_reason
-        uncertain, uncertain_reason = has_uncertain_exclusion(text, span)
+        uncertain, uncertain_reason = has_uncertain_exclusion(text, span, context_policy=context_policy)
         if uncertain:
             return "possible", uncertain_reason
         neg, neg_reason = has_negation(text, span, category)
@@ -943,7 +1013,7 @@ def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
             current, current_reason = has_current(text, span)
             if current:
                 return "present", current_reason
-        poss, poss_reason = has_possible(text, span, category)
+        poss, poss_reason = has_possible(text, span, category, rule_parameters=rules)
         if poss:
             return "possible", poss_reason
         neg, neg_reason = has_negation(text, span, category)
@@ -951,11 +1021,18 @@ def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
             return "absent", neg_reason
         return old, "non_clinical_category_keep_old"
 
-    event_status, event_reason = has_event_frame_status(text, span, category)
+    if rules.temporal_policy != 'legacy':
+        occurrences = target_occurrences(text, span)
+        if len(occurrences) == 1:
+            temporal = explicit_past_procedure(text, *occurrences[0].span(), category, rules)
+            if temporal:
+                return temporal
+
+    event_status, event_reason = has_event_frame_status(text, span, category, rule_parameters=rule_parameters)
     if event_status:
         return event_status, event_reason
 
-    uncertain, uncertain_reason = has_uncertain_exclusion(text, span)
+    uncertain, uncertain_reason = has_uncertain_exclusion(text, span, context_policy=context_policy)
     if uncertain:
         return "possible", uncertain_reason
 
@@ -963,18 +1040,18 @@ def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
     if neg:
         return "absent", neg_reason
 
-    antecedent_status, antecedent_reason = has_if_antecedent_status(text, span, category)
+    antecedent_status, antecedent_reason = has_if_antecedent_status(text, span, category, rule_parameters=rules)
     if antecedent_status:
         return antecedent_status, antecedent_reason
 
     if is_disease_or_finding(category):
-        poss, poss_reason = has_possible(text, span, category)
+        poss, poss_reason = has_possible(text, span, category, rule_parameters=rules)
         if poss:
             return "possible", poss_reason
 
     # Conditional is tested before hypothetical so "consider CRRT if unstable"
     # stays conditional instead of becoming a generic planned intervention.
-    cond, cond_reason = has_conditional(text, span, category)
+    cond, cond_reason = has_conditional(text, span, category, rule_parameters=rules)
     if cond:
         return "conditional", cond_reason
 
@@ -983,15 +1060,19 @@ def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
         return "present", definite_reason
 
     if not is_disease_or_finding(category):
-        poss, poss_reason = has_possible(text, span, category)
+        poss, poss_reason = has_possible(text, span, category, rule_parameters=rules)
         if poss:
             return "possible", poss_reason
 
-    hypo, hypo_reason = has_hypothetical(text, span)
+    hypo, hypo_reason = has_hypothetical(text, span, rule_parameters=rules)
     if hypo:
         return "hypothetical", hypo_reason
 
-    hist, hist_reason = has_historical(text, span, category)
+    if context_policy == "mention_v1" and category in {"disease_or_diagnosis", "finding"}:
+        if ONGOING_TREATMENT_AFTER.match(text[target_end:]):
+            return "present", "shared_context_explicit_ongoing_treatment"
+
+    hist, hist_reason = has_historical(text, span, category, rule_parameters=rules)
     if hist:
         return "historical", hist_reason
 
@@ -1004,24 +1085,43 @@ def infer_assertion(row: dict[str, Any]) -> tuple[str, str]:
     return old, "no_high_confidence_rule_keep_old"
 
 
-def overlay_row(row: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+def overlay_row(row: dict[str, Any], *, note_text=None, context_policy="legacy", rule_parameters=None) -> tuple[dict[str, Any], bool]:
     old = row.get("assertion_status_preview") or "present"
-    new, reason = infer_assertion(row)
+    new, reason = infer_assertion(row, note_text=note_text, context_policy=context_policy, rule_parameters=rule_parameters)
     out = dict(row)
     out["assertion_status_preview"] = new
     out["assertion_scope_overlay_reason"] = reason
     out["assertion_scope_overlay_previous"] = old
     out["assertion_scope_overlay_changed"] = old != new
+    if context_policy != "legacy":
+        out["assertion_context_policy"] = context_policy
+        try:
+            view, a, b, left = bind_mention(row, note_text)
+            out["assertion_context_start"] = left
+            out["assertion_context_end"] = left + len(view)
+            who = explicit_experiencer(view, a, b)
+            if who is not None:
+                out["experiencer_previous"] = row.get("experiencer_preview")
+                out["experiencer_preview"] = who
+        except ValueError:
+            pass
     return out, old != new
 
 
-def process_lines(lines: list[str]) -> tuple[str, int, int, dict[str, Counter]]:
+def process_lines(lines: list[str], context_policy="legacy", notes=None) -> tuple[str, int, int, dict[str, Counter]]:
     output = []
     counts = {key: Counter() for key in ("old", "new", "reason", "change")}
     changed = 0
     for line in lines:
         row = json.loads(line)
-        out, did_change = overlay_row(row)
+        note_text = None
+        if context_policy != "legacy":
+            from refine_tracka_candidates import canonical_note_id
+            key = canonical_note_id(row, candidate=True)
+            if notes is None or key not in notes:
+                raise ValueError("Candidate has no matching source note: " + key)
+            note_text = notes[key]["text"]
+        out, did_change = overlay_row(row, note_text=note_text, context_policy=context_policy)
         old = out.get("assertion_scope_overlay_previous") or "present"
         new = out.get("assertion_status_preview") or "present"
         changed += int(did_change)
@@ -1034,21 +1134,34 @@ def process_lines(lines: list[str]) -> tuple[str, int, int, dict[str, Counter]]:
     return "".join(output), len(lines), changed, counts
 
 
-def processed_batches(stream, workers: int):
+_CONTEXT_STATE = ("legacy", None)
+
+
+def init_context_worker(policy, notes):
+    global _CONTEXT_STATE
+    _CONTEXT_STATE = (policy, notes)
+
+
+def process_context_lines(lines):
+    return process_lines(lines, *_CONTEXT_STATE)
+
+
+def processed_batches(stream, workers: int, context_policy="legacy", notes=None):
     lines = (line for line in stream if line.strip())
     batches = iter(lambda: list(islice(lines, 512)), [])
     if workers == 1:
         for batch in batches:
-            yield process_lines(batch)
+            yield process_lines(batch, context_policy, notes)
         return
     # Bound queued clinical text and preserve input order and summary tie order.
-    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork")) as pool:
-        pending = deque(pool.submit(process_lines, batch) for batch in islice(batches, 2 * workers))
+    with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("fork"),
+                             initializer=init_context_worker, initargs=(context_policy, notes)) as pool:
+        pending = deque(pool.submit(process_context_lines, batch) for batch in islice(batches, 2 * workers))
         while pending:
             yield pending.popleft().result()
             batch = next(batches, None)
             if batch is not None:
-                pending.append(pool.submit(process_lines, batch))
+                pending.append(pool.submit(process_context_lines, batch))
 
 
 def main() -> int:
@@ -1057,9 +1170,17 @@ def main() -> int:
     parser.add_argument("--output", required=True)
     parser.add_argument("--summary-json", required=True)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--context-policy", choices=POLICIES, default="legacy")
+    parser.add_argument("--notes-jsonl-gz", action="append")
     args = parser.parse_args()
     if args.workers < 1:
         parser.error("--workers must be positive")
+    notes = None
+    if args.context_policy != "legacy":
+        if not args.notes_jsonl_gz:
+            parser.error("--context-policy mention_v1 requires original --notes-jsonl-gz")
+        from refine_tracka_candidates import load_notes
+        notes = load_notes(Path(path) for path in args.notes_jsonl_gz)
 
     total = 0
     changed = 0
@@ -1069,7 +1190,7 @@ def main() -> int:
     change_counts: Counter[str] = Counter()
 
     with open_input(Path(args.input)) as in_fh, open_output(Path(args.output)) as out_fh:
-        for output, batch_total, batch_changed, counts in processed_batches(in_fh, args.workers):
+        for output, batch_total, batch_changed, counts in processed_batches(in_fh, args.workers, args.context_policy, notes):
             total += batch_total
             changed += batch_changed
             old_counts.update(counts["old"])
@@ -1081,6 +1202,7 @@ def main() -> int:
     summary = {
         "input": args.input,
         "output": args.output,
+        "context_policy": args.context_policy,
         "total_rows": total,
         "changed_rows": changed,
         "changed_fraction": changed / total if total else 0.0,

@@ -298,6 +298,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-total-notes", type=int, default=240)
     parser.add_argument("--max-notes-per-category", type=int, default=20)
     parser.add_argument("--max-note-chars", type=int, default=7000)
+    parser.add_argument("--long-note-mode", choices=["truncate", "chunk"], default="truncate")
+    parser.add_argument("--chunk-overlap-chars", type=int, default=1000)
     parser.add_argument("--min-acc", type=float, default=0.0)
     parser.add_argument(
         "--output-mode",
@@ -3039,8 +3041,17 @@ def iter_note_entity_results(
     batch_size: int,
     batch_size_chars: int,
     use_multi_texts: bool = False,
+    long_note_mode: str = "truncate",
+    chunk_overlap_chars: int = 1000,
 ):
     """Yield (row, snippet, result) while preserving the old single-process path by default."""
+    from note_chunking import iter_full_note_results, validate_options
+
+    validate_options(long_note_mode, max_note_chars, chunk_overlap_chars)
+    if long_note_mode == "chunk":
+        yield from iter_full_note_results(cat, selected_notes, max_note_chars, chunk_overlap_chars,
+                                          n_process, batch_size, batch_size_chars, use_multi_texts)
+        return
 
     if n_process <= 1 and not use_multi_texts:
         for row in selected_notes:
@@ -3070,6 +3081,10 @@ def iter_note_entity_results(
 
 def main() -> int:
     args = parse_args()
+    from note_chunking import mark_chunk_review, validate_options
+    validate_options(args.long_note_mode, args.max_note_chars, args.chunk_overlap_chars)
+    if args.long_note_mode == "chunk" and (args.note_section_keep_regex or args.note_section_drop_regex):
+        raise ValueError("Full-note chunk mode cannot be combined with section deletion")
     if not os.environ.get("SLURM_JOB_ID") and not args.allow_no_slurm:
         print("ERROR: This script must run inside a SLURM job for MIMIC/MedCAT processing.", file=sys.stderr)
         return 2
@@ -3202,6 +3217,7 @@ def main() -> int:
     assertion_post_judge_counts = Counter()
     output_decision_counts = Counter()
     pre_umls_reject_reason_counts = Counter()
+    coverage_counts = Counter()
 
     notes_processed = 0
     notes_with_entities = 0
@@ -3218,8 +3234,16 @@ def main() -> int:
             args.medcat_n_process,
             args.medcat_batch_size,
             args.medcat_batch_size_chars,
+            long_note_mode=args.long_note_mode,
+            chunk_overlap_chars=args.chunk_overlap_chars,
         ):
             notes_processed += 1
+            if args.long_note_mode == "chunk":
+                coverage_counts.update(result["_chunking"])
+            else:
+                coverage_counts.update({"notes": 1, "source_chars": len(row["TEXT"]),
+                                        "covered_chars": len(snippet), "chunk_calls": 1,
+                                        "truncated_notes": int(len(snippet) < len(row["TEXT"]))})
             if args.progress_every > 0 and notes_processed % args.progress_every == 0:
                 print(f"[progress] processed_notes={notes_processed} entities_seen={entities_seen}", flush=True)
 
@@ -3311,6 +3335,7 @@ def main() -> int:
                     value_parse,
                     policy,
                 )
+                action, reasons = mark_chunk_review(ent, action, reasons, flags)
                 if action == "value_parse" and value_parse.get("numeric_value") is None:
                     value_parse["value_status"] = "unknown"
                 if action != "value_parse":
@@ -3476,6 +3501,10 @@ def main() -> int:
             "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         },
         "sampling": selection_stats,
+        "linker_coverage": {"mode": args.long_note_mode, "chunk_width": args.max_note_chars,
+                            "overlap": args.chunk_overlap_chars, "counts": dict(coverage_counts),
+                            "complete": coverage_counts["source_chars"] == coverage_counts["covered_chars"]
+                            and notes_processed == len(selected_notes)},
         "note_text_filter_stats": note_text_filter_stats,
         "output_mode": args.output_mode,
         "pre_umls_min_keep_score": args.pre_umls_min_keep_score,

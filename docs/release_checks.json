@@ -1,0 +1,45 @@
+{
+  "version": "v2026.12.01",
+  "status": "passed",
+  "job_id": "53752410",
+  "new_clinical_evaluation": false,
+  "fresh_end_to_end_medcat_run": false,
+  "private_data_or_model_assets_published": false,
+  "source_review": {
+    "files": 70,
+    "findings": 0
+  },
+  "tests.log": {
+    "returncode": 0,
+    "seconds": 4.0421194499358535
+  },
+  "pip_check.log": {
+    "returncode": 0,
+    "seconds": 2.017388330772519
+  },
+  "release_help.log": {
+    "returncode": 0,
+    "seconds": 0.06632338929921389
+  },
+  "slurm_syntax.log": {
+    "returncode": 0,
+    "seconds": 0.005852028727531433
+  },
+  "tests_passed": 58,
+  "runtime_versions": {
+    "python": "3.10.8",
+    "medcat": "2.8.6",
+    "spacy": "3.8.14",
+    "numpy": "2.2.6",
+    "matplotlib": "3.10.9"
+  },
+  "default_assertion_equivalence": {
+    "candidate_rows": 15763,
+    "comparisons": 47289,
+    "mismatches": 0,
+    "seconds": 6.383708853274584,
+    "comparator": "frozen November 17 source",
+    "full_pipeline_parity": false
+  },
+  "total_seconds": 12.9862761804834
+}

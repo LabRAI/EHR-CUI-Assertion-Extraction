@@ -218,11 +218,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--allow-broad-single-word", action="store_true", help="Disable strict single-word filtering; usually not recommended")
     parser.add_argument(
         "--overlap-mode",
-        choices=["replace", "add_missing"],
+        choices=["replace", "add_missing", "guarded_add_missing"],
         default="replace",
         help=(
             "replace drops overlapping disease linker rows and writes ontology rows; "
-            "add_missing preserves overlapping disease linker rows and only adds non-overlapping ontology rows"
+            "add_missing preserves all overlapping rows; guarded_add_missing is experimental, "
+            "retains supported clinical anchors and adds only semantically supported missing targets"
         ),
     )
     parser.add_argument("--allow-no-slurm", action="store_true", help="Developer escape hatch for tiny synthetic tests")
@@ -517,6 +518,11 @@ def process_note(note_id):
     if note is None:
         return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), 0, 0, 0, Counter()
     matches = find_ontology_matches(note.get("text") or "", lexicon, max_words=max_words)
+    guarded=overlap_mode=='guarded_add_missing'
+    if guarded:
+        from bounded_candidate_refinement import blocks_supplement, ontology_supplement_supported
+        from clinical_semantic_recovery import repair
+        rows=[repair(row,note.get('text') or '') for row in rows]
     overlapping_match_indexes = set()
     output = []
     added = dropped = skipped = 0
@@ -531,7 +537,8 @@ def process_note(note_id):
         for match_i, match in enumerate(matches):
             if overlaps(ps, pe, int(match["span_start"]), int(match["span_end"])):
                 row_overlaps_match = True
-                overlapping_match_indexes.add(match_i)
+                if not guarded or blocks_supplement(row):
+                    overlapping_match_indexes.add(match_i)
                 if overlap_mode == "replace" and row_is_disease:
                     dropped += 1
                     break
@@ -539,10 +546,23 @@ def process_note(note_id):
             continue
         output.append(json.dumps(row, ensure_ascii=False) + "\n")
     for match_i, match in enumerate(matches):
-        if overlap_mode == "add_missing" and match_i in overlapping_match_indexes:
+        if overlap_mode in {"add_missing", "guarded_add_missing"} and match_i in overlapping_match_indexes:
             skipped += 1
             continue
-        output.append(json.dumps(make_ontology_row(match, note_id, note), ensure_ascii=False) + "\n")
+        candidate=make_ontology_row(match,note_id,note)
+        if guarded:
+            if not ontology_supplement_supported(candidate):
+                skipped+=1
+                counts['guarded_unsupported_semantics']+=1
+                continue
+            import apply_assertion_scope_overlay as assertion_scope
+            from context_profile import mention_view
+            local,a,b,_=mention_view(note.get('text') or '',candidate['span_start'],candidate['span_end'],events=True)
+            scoped=dict(candidate,evidence=local,evidence_context=local,span_start=a,span_end=b)
+            label,reason=assertion_scope.infer_assertion(scoped)
+            candidate.update(assertion_status_preview=label,guarded_supplement=True,needs_review=True,
+                filter_action='review_candidate',evidence_context=local,guarded_assertion_reason=reason)
+        output.append(json.dumps(candidate, ensure_ascii=False) + "\n")
         added += 1
         counts[match["entry"].norm] += 1
     return "".join(output), added, dropped, skipped, counts

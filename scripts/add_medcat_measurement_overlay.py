@@ -194,6 +194,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--summary-json", required=True)
     p.add_argument("--name", default="measurement_overlay")
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--measurement-policy", choices=["legacy", "local_v1"], default="legacy")
     return p.parse_args()
 
 
@@ -297,7 +298,7 @@ def repair_existing_row(row: dict[str, Any], note_text: str) -> tuple[dict[str, 
     context, ctx_start, ctx_end = base.clean_context_with_span(context_raw, ctx_start, ctx_end)
     value_parse = base.parse_lab_value(alias, spec["pretty_name"], context, ctx_start, ctx_end,
                                       note_text=note_text, note_start=new_start, note_end=new_end)
-    if not value_parse.get("numeric_value"):
+    if value_parse.get("numeric_value") is None:
         return row, False
     updated = dict(row)
     updated["span_start"] = new_start
@@ -336,6 +337,7 @@ def add_missing_rows(
     note_meta: dict[str, Any],
     existing: list[dict[str, Any]],
     pattern_map: dict[str, re.Pattern[str]],
+    *, measurement_policy: str = "legacy", protect_existing: bool = False,
 ) -> list[dict[str, Any]]:
     note_text = str(note_meta.get("text") or "")
     output = list(existing)
@@ -355,6 +357,14 @@ def add_missing_rows(
                 ov = overlap(start, end, rs, re_)
                 if ov <= 0:
                     continue
+                if (measurement_policy == "local_v1" or protect_existing) and (
+                    row.get("filter_action") == "reject_candidate"
+                    or (row.get("concept_category_preview") == "medication_or_substance"
+                        and row.get("filter_action") in TARGET_ACTIONS
+                        and rs <= start and end <= re_ and (rs, re_) != (start, end))
+                ):
+                    skip_new_row = True
+                    break
                 if row.get("filter_action") == "value_parse":
                     skip_new_row = True
                     break
@@ -364,21 +374,29 @@ def add_missing_rows(
                     overlapping_indices.append(idx)
             if skip_new_row:
                 continue
-            if overlapping_indices:
-                remove_set = set(overlapping_indices)
-                output = [row for idx, row in enumerate(output) if idx not in remove_set]
-                spans = [(int(r.get("span_start") or 0), int(r.get("span_end") or 0)) for r in output]
-                seen = {(int(r.get("span_start") or 0), int(r.get("span_end") or 0), base.norm_key(r.get("span") or "")) for r in output}
             key = (start, end, base.norm_key(note_text[start:end]))
-            if key in seen:
+            if key in seen and not overlapping_indices:
                 continue
             sentence = base.sentence_for_span(note_text, start, end, 420)
             context_raw, ctx_start, ctx_end = base.context_with_marker(note_text, start, end)
             context, ctx_start, ctx_end = base.clean_context_with_span(context_raw, ctx_start, ctx_end)
-            value_parse = base.parse_lab_value(alias_key, spec["pretty_name"], context, ctx_start, ctx_end,
-                                              note_text=note_text, note_start=start, note_end=end)
-            if not value_parse.get("numeric_value"):
+            if measurement_policy == "local_v1":
+                from bounded_candidate_refinement import local_measurement
+                parsed = local_measurement(note_text, start, end, alias_key, spec)
+                if parsed is None:
+                    continue
+                value_parse, context = parsed
+            else:
+                value_parse = base.parse_lab_value(alias_key, spec["pretty_name"], context, ctx_start, ctx_end,
+                                                  note_text=note_text, note_start=start, note_end=end)
+            if value_parse.get("numeric_value") is None:
                 continue
+            # Commit replacement only after parsing; failed attempts are no-ops.
+            if overlapping_indices:
+                remove_set = set(overlapping_indices)
+                output = [old for idx, old in enumerate(output) if idx not in remove_set]
+                spans = [(int(old.get("span_start") or 0), int(old.get("span_end") or 0)) for old in output]
+                seen = {(int(old.get("span_start") or 0), int(old.get("span_end") or 0), base.norm_key(old.get("span") or "")) for old in output}
             row = {
                 "note_row_id": note_id,
                 "subject_id": note_meta.get("subject_id") or "",
@@ -427,6 +445,10 @@ def add_missing_rows(
                 "value_context": base.clip(context, 650),
             }
             output.append(row)
+            if measurement_policy == "local_v1":
+                row["measurement_repair"] = "source_alias_local_observation"
+                row["measurement_mapping_source"] = "existing_TARGET_CONCEPTS_not_new_crosswalk"
+                row["measurement_policy"] = measurement_policy
             spans.append((start, end))
             seen.add(key)
     return output
@@ -435,19 +457,19 @@ def add_missing_rows(
 _NOTE_STATE = None
 
 
-def init_note_worker(notes, by_note, pattern_map):
+def init_note_worker(notes, by_note, pattern_map, measurement_policy="legacy"):
     global _NOTE_STATE
-    _NOTE_STATE = (notes, by_note, pattern_map)
+    _NOTE_STATE = (notes, by_note, pattern_map, measurement_policy)
 
 
 def process_note(note_id):
-    notes, by_note, pattern_map = _NOTE_STATE
+    notes, by_note, pattern_map, measurement_policy = _NOTE_STATE
     note_meta = notes.get(note_id) or {}
     note_text = str(note_meta.get("text") or "")
     repaired_rows = []
     repaired_count = 0
     aliases = Counter()
-    for row in by_note[note_id]:
+    for row in by_note.get(note_id, []):
         if note_text and row.get("filter_action") in TARGET_ACTIONS:
             repaired, did_repair = repair_existing_row(row, note_text)
             if did_repair:
@@ -456,10 +478,37 @@ def process_note(note_id):
                 aliases[base.leading_lab_alias(repaired.get("span") or "") or "unknown"] += 1
                 continue
         repaired_rows.append(row)
-    rows = add_missing_rows(note_id, note_meta, repaired_rows, pattern_map) if note_text else repaired_rows
+    # Retain the legacy measurement outputs before adding bounded recoveries.
+    # Replacing the entire parser drops valid temporal observations (when Na
+    # was 130) and changes existing value-status assignments outside the gold.
+    if note_text and measurement_policy == "local_v1" and by_note.get(note_id):
+        repaired_rows = add_missing_rows(note_id, note_meta, repaired_rows, pattern_map,
+                                        protect_existing=True)
+    if note_text and measurement_policy == "local_v1":
+        from bounded_candidate_refinement import measurement_rows
+        from paired_refinement import occurrence
+        recovered = []
+        for index, row in enumerate(repaired_rows):
+            if spec_for_alias_key(base.norm_key(row.get("span") or "")) is None:
+                recovered.append(row)
+                continue
+            try:
+                occurrence(row, note_text)
+            except ValueError:
+                recovered.append(dict(row, measurement_scope_abstention="source_alignment"))
+                continue
+            updated = measurement_rows([(index, row)], note_text)[0][1]
+            if updated != row:
+                updated["measurement_policy"] = measurement_policy
+                repaired_count += 1
+                aliases[base.norm_key(updated["span"])] += 1
+            recovered.append(updated)
+        repaired_rows = recovered
+    rows = add_missing_rows(note_id, note_meta, repaired_rows, pattern_map,
+                            measurement_policy=measurement_policy) if note_text else repaired_rows
     rows.sort(key=lambda r: (int(r.get("span_start") or 0), int(r.get("span_end") or 0), str(r.get("span") or "")))
     output = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
-    return output, repaired_count, max(0, len(rows) - len(by_note[note_id])), aliases, len(rows)
+    return output, repaired_count, max(0, len(rows) - len(by_note.get(note_id, []))), aliases, len(rows)
 
 
 def main() -> int:
@@ -492,11 +541,12 @@ def main() -> int:
                     by_note[note_id].append(row)
 
     from note_workers import ordered_note_results
+    note_ids = sorted(set(notes) | set(by_note)) if args.measurement_policy == "local_v1" else sorted(by_note)
     total_rows = 0
     with open_output(out_path) as out_fh:
         for output, repaired, added, aliases, count in ordered_note_results(
-                process_note, iter(sorted(by_note)), workers=args.workers,
-                initializer=init_note_worker, initargs=(notes, by_note, pattern_map)):
+                process_note, iter(note_ids), workers=args.workers,
+                initializer=init_note_worker, initargs=(notes, by_note, pattern_map, args.measurement_policy)):
             out_fh.write(output)
             summary["repaired_rows"] += repaired
             summary["added_rows"] += added
@@ -508,6 +558,9 @@ def main() -> int:
     summary_path = Path(args.summary_json)
     summary_path.write_text(json.dumps({
         "name": args.name,
+        "measurement_policy": args.measurement_policy,
+        "notes_considered": len(note_ids),
+        "notes_without_linker_candidates": sum(not by_note.get(nid) for nid in note_ids),
         "output": str(out_path),
         "summary": {
             "repaired_rows": summary["repaired_rows"],

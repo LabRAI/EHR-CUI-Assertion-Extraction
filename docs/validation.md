@@ -1,5 +1,9 @@
 # Validation Scope
 
+Historical evaluation record. Current packaging checks and research limitations
+are in [release_validation.md](release_validation.md). These are not new
+measurements on the release tag or on a collaborator's private test data.
+
 This repository contains the current extraction profile only. The deployed
 pipeline does not call an LLM. LLMs were used separately to propose adversarial
 failure patterns and adjudicate synthetic test labels without access to

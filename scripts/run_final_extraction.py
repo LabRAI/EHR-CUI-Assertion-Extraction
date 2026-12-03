@@ -26,6 +26,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--notes-per-task", type=int, default=0)
     parser.add_argument("--max-notes", type=int, default=0)
     parser.add_argument("--max-note-chars", type=int, default=7000)
+    parser.add_argument("--long-note-mode", choices=["truncate", "chunk"], default="truncate")
+    parser.add_argument("--chunk-overlap-chars", type=int, default=1000)
+    parser.add_argument("--context-policy", choices=["legacy", "mention_v1"], default="legacy",
+                        help="Opt-in shared source-aligned assertion context; legacy remains default")
+    parser.add_argument("--measurement-policy", choices=["legacy", "local_v1"], default="legacy",
+                        help="Opt-in source-local measurement recovery, including notes without linker candidates")
     parser.add_argument("--medcat-batch-size", type=int, default=-1)
     parser.add_argument("--medcat-batch-size-chars", type=int, default=1_000_000)
     parser.add_argument("--progress-every", type=int, default=1000)
@@ -104,6 +110,8 @@ def concatenate_candidates(paths: Iterable[Path], output_path: Path) -> int:
 
 def main() -> int:
     args = parse_args()
+    from note_chunking import validate_options
+    validate_options(args.long_note_mode, args.max_note_chars, args.chunk_overlap_chars)
     if not os.environ.get("SLURM_JOB_ID") and not args.allow_no_slurm:
         print("ERROR: run final extraction through SLURM.", file=sys.stderr)
         return 2
@@ -137,6 +145,8 @@ def main() -> int:
             "--notes-per-task", str(args.notes_per_task),
             "--max-notes", str(args.max_notes),
             "--max-note-chars", str(args.max_note_chars),
+            "--long-note-mode", args.long_note_mode,
+            "--chunk-overlap-chars", str(args.chunk_overlap_chars),
             "--output-mode", "all_non_rejected",
             "--medcat-batch-size", str(args.medcat_batch_size),
             "--medcat-batch-size-chars", str(args.medcat_batch_size_chars),
@@ -189,6 +199,7 @@ def main() -> int:
             "--summary-json", str(reports / "measurement_summary.json"),
             "--name", args.variant_name,
             "--workers", post_workers,
+            "--measurement-policy", args.measurement_policy,
         ]
     )
     ontology_command = [
@@ -213,6 +224,8 @@ def main() -> int:
             "--output", str(assertion / "medcat_candidates.jsonl.gz"),
             "--summary-json", str(reports / "assertion_summary.json"),
             "--workers", post_workers,
+            "--context-policy", args.context_policy,
+            "--notes-jsonl-gz", str(selected_notes),
         ]
     )
     run(
@@ -225,11 +238,17 @@ def main() -> int:
             "--name", args.variant_name,
             "--strictness", "aggressive",
             "--workers", post_workers,
+            "--context-policy", args.context_policy,
         ]
     )
 
     manifest = {
         "pipeline": "final_extraction_v1",
+        "context_policy": args.context_policy,
+        "measurement_policy": args.measurement_policy,
+        "long_note_mode": args.long_note_mode,
+        "max_chars_per_linker_call": args.max_note_chars,
+        "chunk_overlap_chars": args.chunk_overlap_chars,
         "variant": args.variant_name,
         "slurm_job_id": os.environ.get("SLURM_JOB_ID"),
         "workers": config.get("workers"),

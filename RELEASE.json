@@ -1,0 +1,13 @@
+{
+  "version": "v2026.12.01",
+  "profile": "fixed_cpu_compatibility",
+  "entrypoint": "scripts/run_release.py",
+  "base_commit": "b294e429034f9a96fd89c4d2579bc8bd403d4d02",
+  "context_policy": "legacy",
+  "measurement_policy": "legacy",
+  "long_note_mode": "truncate",
+  "max_chars_per_linker_call": 7000,
+  "automatic_adaptation": false,
+  "llm_in_default_pipeline": false,
+  "clinical_generalization_claimed": false
+}

@@ -68,6 +68,7 @@ root = Path(sys.argv[2])
 config = root / 'config.json'
 config.write_text(json.dumps({'task_count': 1, 'variant_name': 'failure_test'}))
 runner.parse_args = lambda: SimpleNamespace(workers=1, allow_no_slurm=False,
+    long_note_mode='truncate', max_note_chars=7000, chunk_overlap_chars=1000,
     config=str(config), modelpack=str(config), filter_policy=str(config),
     output_root=str(root / 'output'))
 runner.base.load_policy = lambda _: {}

@@ -27,6 +27,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import extract_medcat_candidates as base  # noqa: E402
+from note_chunking import mark_chunk_review, validate_options
 
 
 GLOBAL_CAT = None
@@ -43,6 +44,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-note-chars", type=int, default=7000)
+    parser.add_argument("--long-note-mode", choices=["truncate", "chunk"], default="truncate")
+    parser.add_argument("--chunk-overlap-chars", type=int, default=1000)
     parser.add_argument("--min-acc", type=float, default=0.0)
     parser.add_argument(
         "--output-mode",
@@ -134,6 +137,7 @@ def process_task(task_id: str) -> dict[str, Any]:
     assertion_post_judge_counts: Counter[str] = Counter()
     output_decision_counts: Counter[str] = Counter()
     pre_umls_reject_reason_counts: Counter[str] = Counter()
+    coverage_counts: Counter[str] = Counter()
 
     notes_processed = 0
     notes_with_entities = 0
@@ -157,8 +161,16 @@ def process_task(task_id: str) -> dict[str, Any]:
             int(args.medcat_batch_size),
             int(args.medcat_batch_size_chars),
             bool(args.medcat_use_multi_texts),
+            args.long_note_mode,
+            int(args.chunk_overlap_chars),
         ):
             notes_processed += 1
+            if args.long_note_mode == "chunk":
+                coverage_counts.update(result["_chunking"])
+            else:
+                coverage_counts.update({"notes": 1, "source_chars": len(row["TEXT"]),
+                                        "covered_chars": len(snippet), "chunk_calls": 1,
+                                        "truncated_notes": int(len(snippet) < len(row["TEXT"]))})
             if int(args.progress_every) > 0 and notes_processed % int(args.progress_every) == 0:
                 print(
                     f"[prefork progress] task={task_id} processed_notes={notes_processed} "
@@ -251,6 +263,7 @@ def process_task(task_id: str) -> dict[str, Any]:
                     value_parse,
                     policy,
                 )
+                action, reasons = mark_chunk_review(ent, action, reasons, flags)
                 if action == "value_parse" and value_parse.get("numeric_value") is None:
                     value_parse["value_status"] = "unknown"
                 if action != "value_parse":
@@ -429,6 +442,10 @@ def process_task(task_id: str) -> dict[str, Any]:
             "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES"),
         },
         "sampling": selection_stats,
+        "linker_coverage": {"mode": args.long_note_mode, "chunk_width": int(args.max_note_chars),
+                            "overlap": int(args.chunk_overlap_chars), "counts": dict(coverage_counts),
+                            "complete": coverage_counts["source_chars"] == coverage_counts["covered_chars"]
+                            and notes_processed == len(selected_notes)},
         "note_text_filter_stats": note_text_filter_stats,
         "output_mode": args.output_mode,
         "pre_umls_min_keep_score": float(args.pre_umls_min_keep_score),
@@ -598,6 +615,7 @@ def prepare_tasks(args: argparse.Namespace, cfg: dict[str, Any], out_root: Path)
 
 def main() -> int:
     args = parse_args()
+    validate_options(args.long_note_mode, args.max_note_chars, args.chunk_overlap_chars)
     if not os.environ.get("SLURM_JOB_ID") and not args.allow_no_slurm:
         print("ERROR: run prefork MedCAT benchmarking through SLURM.", file=sys.stderr)
         return 2

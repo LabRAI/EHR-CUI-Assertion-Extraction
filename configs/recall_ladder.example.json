@@ -1,0 +1,14 @@
+{
+  "version": "retention-ladder-v1",
+  "strict_min_score": 0.99,
+  "broad_restore_reasons": [
+    "tracka_strict_anatomy_aggressive",
+    "tracka_strict_clinical_attribute_aggressive",
+    "tracka_strict_other_aggressive",
+    "tracka_strict_lab_without_value"
+  ],
+  "review_notes_per_split": 50,
+  "seed": 20261109,
+  "linker_character_cap": 7000,
+  "automatic_llm_calls": false
+}

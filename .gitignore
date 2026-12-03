@@ -30,6 +30,16 @@ benchmarks/
 # Local configs
 configs/*.local.json
 *.env
+*.gguf
+*.safetensors
+*.pt
+*.pem
+*.key
+ehr_extract_*.out
+ehr_extract_*.err
+harvard_default_output/
+*.private.*
+*.request.json
 
 # OS/editor
 .DS_Store

@@ -1,283 +1,79 @@
 # EHR CUI-Assertion Extraction
 
-Schema-aware extraction code for turning clinical notes into structured
-concept/assertion records:
+**v2026.12.01: CPU-only, one configuration, one extraction run.**
 
-```text
-MIMIC-style notes
-  -> MedCAT span-level entity linking
-  -> schema-aware candidate filtering
-  -> lab/vital measurement parsing
-  -> conservative MedCAT-CDB ontology coverage
-  -> target-local assertion inference
-  -> final boundary/category quality gate
-  -> structured concept-assertion-value records
-```
+Convert local clinical notes into concept, assertion and measurement records.
+MedCAT linking is followed by schema filtering, numeric-layout parsing, ontology
+coverage and target-local rule-based refinement. The release command uses no
+GPU, external LLM, automatic adaptation or second model-review pass.
 
-This repository contains code only. It does not include MIMIC notes, UMLS
-terminology files, MedCAT modelpacks, generated candidate files, logs, or any
-patient text.
+**Start with [HANDOFF.md](HANDOFF.md).** See [release validation](docs/release_validation.md)
+for the distinction between software checks and clinical performance.
 
-## For Collaborators
+Publication checks: 58 tests passed and 47,289 frozen-source assertion comparisons
+had no differences. This is not a new full-pipeline clinical accuracy result.
 
-If you are using this package to run extraction at Harvard, start with
-[`docs/harvard_default_handoff.md`](docs/harvard_default_handoff.md). It is a
-fixed one-run handoff: fill three local paths in one SLURM template and submit.
+## Install
 
-This checkout includes validated CPU execution improvements; see
-[`docs/cpu_efficiency.md`](docs/cpu_efficiency.md) for the paired runtime and
-unchanged-output checks. The fixed handoff command is the same.
+Use Linux and Python 3.10. Install on a compute node if required by your cluster.
+Licensed model assets are separate and must stay outside Git.
 
-Selected numeric layout repairs are integrated into that same command; see
-[`docs/numeric_structures.md`](docs/numeric_structures.md) for supported formats,
-measured runtime, and validation limits. No separate patch command is needed.
+    git clone --branch v2026.12.01 --single-branch https://github.com/LabRAI/EHR-CUI-Assertion-Extraction.git
+    cd EHR-CUI-Assertion-Extraction
+    python3.10 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -r requirements.txt
+    cp configs/release.example.json configs/release.local.json
 
-For the current validation scope and limitations, see
-[`docs/validation.md`](docs/validation.md).
+Set four local paths in the JSON: notes, modelpack ZIP, matching CDB, and a fresh
+private output directory. Relative paths resolve against the JSON directory.
+The local config is ignored by Git; modelpack and CDB are not bundled.
 
-The repository is designed so each site keeps its own restricted assets outside
-git:
+## Run Once
 
-- local clinical note shards;
-- a licensed MedCAT modelpack;
-- licensed UMLS files if UMLS CUI normalization is needed;
-- private output and log directories.
+Check paths without reading notes or loading the model:
 
-## Why This Exists
+    .venv/bin/python scripts/run_release.py --config configs/release.local.json --check-config
 
-The downstream EHR generator is trained on structured clinical events rather
-than raw note text. The extraction layer therefore needs to preserve clinically
-important signals that are easy to lose in naive note processing:
+Submit from the repository directory:
 
-- positive, negative, possible, historical, family, and social context;
-- lab/vital value status such as high, low, normal, or abnormal;
-- numeric value and unit fields when they are available;
-- section and note-category cues that disambiguate abbreviations and context.
+    sbatch slurm/templates/run_release.sbatch
 
-The linker is used as a high-recall anchor generator. The final training view is
-created by conservative schema rules and strict gates, not by accepting every
-raw linker output.
+Or, when already inside an allocated CPU compute node:
 
-## Repository Layout
+    .venv/bin/python scripts/run_release.py --config configs/release.local.json
 
-```text
-configs/
-  extraction_schema.json                 # final pair schema
-  linker_filter_policy.example.json      # sanitized schema-aware filter policy
-docs/
-  harvard_default_handoff.md             # one-run external collaborator guide
-  genie_handoff.md                       # external collaborator run guide
-  data_and_license.md                    # restricted-data handling notes
-  pipeline.md                            # stage-by-stage extraction workflow
-  validation.md                          # current evaluation scope and limits
-examples/
-  toy_notes.jsonl                        # synthetic notes only
-scripts/
-  run_harvard_default.py                 # fixed Harvard entry point
-  run_final_extraction.py                # complete validated extraction stack
-  run_extraction_auto.py                 # linker-only auto CPU runner
-  shard_mimic_notes.py                   # local restricted-note sharding
-  extract_medcat_candidates.py           # standard MedCAT + schema filter
-  extract_medcat_candidates_prefork4.py  # optimized prefork linker engine
-  add_medcat_cdb_ontology_overlay.py     # optional strict disease coverage overlay
-  add_medcat_measurement_overlay.py      # optional lab/vital value overlay
-  apply_candidate_specificity_gate.py    # optional broad-anchor quality gate
-  build_snomed_umls_crosswalk.py         # licensed UMLS crosswalk builder
-  annotate_snomed_umls_candidates.py     # add UMLS CUI mapping to candidates
-  build_full_shard_strict_pair_splits.py # strict pair split builder
-  build_strict_sft_dataset.py            # strict decision and pair construction
-  validate_medcat_full_shards.py         # shard-level validation
-  summarize_*.py                         # summary and scaling reports
-slurm/templates/
-  *.sbatch                               # cluster job templates
-```
+The template requests 4 CPUs and 68 GB; workers follow the allocation. Supply
+your site's account/partition/QoS when required. Memory depends on the modelpack
+and data volume; 68 GB is not a guarantee for every batch.
 
-## Data Boundary
+## Outputs
 
-You must stage restricted assets locally before running the pipeline:
+    <output_root>/variant_final/05_final/medcat_candidates.jsonl.gz
+    <output_root>/variant_final/final_pipeline_manifest.json
+    <output_root>/release_run.json
 
-- MIMIC-III or equivalent credentialed clinical note archive;
-- licensed MedCAT modelpack;
-- licensed UMLS release files such as `MRCONSO.RRF` or `MRCONSO.RRF.gz`.
+The candidate stream includes review/rejection decisions, not just confirmed
+facts. Read HANDOFF.md before counting entities. Existing runs are not overwritten.
 
-Do not commit these assets. Do not commit generated extraction outputs unless
-they are synthetic and manually verified to contain no patient text.
+## Important Limits
 
-## Quick Start
+- Compatibility mode links only the first 7,000 characters per note. Set
+  long_note_mode to chunk explicitly for full-note overlapping windows. Coverage,
+  outputs and runtime change; this is not the same benchmark setting.
+- Preserve identifier namespaces: SNOMED IDs are not UMLS CUIs. Changing the
+  modelpack can change outputs. Local extraction needs no UMLS API key; asset
+  access/licensing and any required crosswalk remain separate responsibilities.
+- CPU-LLM review experiments are not production defaults or clinical validation.
+- Never publish notes, outputs, CDBs, modelpacks, credentials or unredacted logs.
 
-Create an environment:
+## Handoff Files
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -r requirements.txt
-```
+- [HANDOFF.md](HANDOFF.md): setup, one-run command, outputs and troubleshooting.
+- [RELEASE.json](RELEASE.json): version and default-policy contract.
+- [docs/release_validation.md](docs/release_validation.md): evidence and limits.
+- [docs/maintainer_handoff.md](docs/maintainer_handoff.md): continuation notes for developers/Codex.
+- [docs/data_and_license.md](docs/data_and_license.md): restricted-asset boundaries.
 
-For more installation detail, see [`docs/installation.md`](docs/installation.md).
-
-Copy the policy template and fill in local paths outside git:
-
-```bash
-cp configs/linker_filter_policy.example.json configs/linker_filter_policy.local.json
-```
-
-Check the wrapper without loading restricted data:
-
-```bash
-python3 scripts/run_final_extraction.py \
-  --notes-jsonl-gz examples/toy_notes.jsonl \
-  --modelpack /tmp/not_loaded_in_dry_run.zip \
-  --cdb-path /tmp/not_loaded_in_dry_run_cdb \
-  --filter-policy configs/linker_filter_policy.example.json \
-  --output-root /tmp/ehr_extraction_smoke \
-  --variant-name toy_dry_run \
-  --workers 2 \
-  --allow-no-slurm \
-  --dry-run
-```
-
-Run the complete extractor. It automatically detects CPU cores from SLURM,
-uses the optimized prefork/batched linker path, and then applies the validated
-measurement, ontology, assertion, and final refinement stages:
-
-```bash
-python3 scripts/run_final_extraction.py \
-  --notes-jsonl-gz /path/to/private/note_shards/notes_shard_000000.jsonl.gz \
-  --modelpack /path/to/licensed/medcat_modelpack.zip \
-  --cdb-path /path/to/licensed/medcat_modelpack/cdb \
-  --filter-policy configs/linker_filter_policy.local.json \
-  --output-root /path/to/private/extraction_auto \
-  --variant-name shard000_auto
-```
-
-Shard notes through a SLURM job:
-
-```bash
-python3 scripts/shard_mimic_notes.py \
-  --zip /path/to/restricted/mimic.zip \
-  --output-dir /path/to/private/note_shards \
-  --notes-per-shard 5000
-```
-
-Extract linker candidates from a shard:
-
-```bash
-python3 scripts/extract_medcat_candidates.py \
-  --notes-jsonl-gz /path/to/private/note_shards/notes_shard_000000.jsonl.gz \
-  --modelpack /path/to/licensed/medcat_modelpack.zip \
-  --filter-policy configs/linker_filter_policy.local.json \
-  --output-dir /path/to/private/extraction/shard_000000 \
-  --selection-mode range \
-  --start-note-index 1 \
-  --end-note-index 5000 \
-  --output-mode all_non_rejected \
-  --compress-output
-```
-
-Use `all_non_rejected` when any downstream measurement, ontology, assertion,
-or final-refinement stage will consume the linker output. The stricter
-`strict_pre_umls` mode is reserved for standalone linker benchmarks.
-
-Optionally add a strict disease ontology overlay from the licensed MedCAT CDB.
-This can recover exact disease anchors missed by contextual linking while
-keeping broad single-word terms filtered out. For clinical notes, prefer
-`--overlap-mode add_missing` so existing MedCAT rows keep their local assertion
-and context fields:
-
-```bash
-python3 scripts/add_medcat_cdb_ontology_overlay.py \
-  --cdb-path /path/to/licensed/medcat_modelpack/cdb \
-  --notes-jsonl-gz /path/to/private/note_shards/notes_shard_000000.jsonl.gz \
-  --candidate-jsonl /path/to/private/extraction/shard_000000 \
-  --output-dir /path/to/private/extraction_overlay/shard_000000 \
-  --overlap-mode add_missing \
-  --summary-json /path/to/private/extraction_overlay/ontology_overlay_summary.json
-```
-
-Optionally apply a broad-anchor specificity gate before strict pair construction.
-This demotes generic disease candidates such as `disease`, `disorder`, `brain`,
-`liver`, and `renal` to `reject_candidate`, while preserving the same candidate
-JSONL schema:
-
-```bash
-python3 scripts/apply_candidate_specificity_gate.py \
-  --candidate-jsonl /path/to/private/extraction_overlay/shard_000000 \
-  --output-dir /path/to/private/extraction_specific/shard_000000 \
-  --summary-json /path/to/private/extraction_specific/specificity_gate_summary.json
-```
-
-Optionally apply a conservative measurement overlay for common lab/vital aliases
-that are easy for a general linker to miss or over-expand:
-
-```bash
-python3 scripts/add_medcat_measurement_overlay.py \
-  --notes-jsonl-gz /path/to/private/note_shards/notes_shard_000000.jsonl.gz \
-  --candidate-jsonl /path/to/private/extraction_specific/shard_000000 \
-  --output-dir /path/to/private/extraction_measurements/shard_000000 \
-  --summary-json /path/to/private/extraction_measurements/measurement_overlay_summary.json
-```
-
-`scripts/run_extraction_auto.py` remains available for linker-only scaling
-benchmarks. Use `scripts/run_final_extraction.py` for collaborator extraction.
-
-Build a SNOMED-to-UMLS crosswalk from licensed UMLS files:
-
-```bash
-python3 scripts/build_snomed_umls_crosswalk.py \
-  --mrconso /path/to/UMLS/META/MRCONSO.RRF.gz \
-  --candidate-jsonl /path/to/private/extraction/shard_000000/medcat_candidates.jsonl.gz \
-  --output-dir /path/to/private/umls_crosswalk
-```
-
-Annotate candidates and create strict pair splits:
-
-```bash
-python3 scripts/annotate_snomed_umls_candidates.py \
-  --crosswalk-jsonl /path/to/private/umls_crosswalk/snomed_umls_crosswalk.jsonl.gz \
-  --candidate-jsonl /path/to/private/extraction/shard_000000/medcat_candidates.jsonl.gz \
-  --output-jsonl /path/to/private/annotated/shard_000000/medcat_candidates_with_umls.jsonl.gz \
-  --summary-json /path/to/private/annotated/shard_000000/summary.json
-
-python3 scripts/build_full_shard_strict_pair_splits.py \
-  --input-root /path/to/private/annotated \
-  --output-dir /path/to/private/pair_splits \
-  --release-name strict_pairs_v1
-```
-
-For real MIMIC or licensed MedCAT/UMLS processing, run these commands inside
-SLURM. The scripts intentionally block project-scale processing on login nodes
-unless `--allow-no-slurm` is explicitly supplied for local synthetic tests.
-
-## Current Benchmark Reference
-
-On the internal 10K-note benchmark, the optimized prefork/batched linker path
-processed 10K notes on 4 CPU cores in about 37 minutes for the accepted CPU
-base and about 38 minutes with the numeric candidate. Use
-`scripts/build_extraction_scaling_benchmark.py` and
-`scripts/summarize_extraction_scaling_benchmark.py` to reproduce a site-local
-runtime sweep.
-
-## Deployment Entry Point
-
-`scripts/run_final_extraction.py` is the main deployment wrapper. It detects
-SLURM CPU allocation or local CPU affinity, runs the prefork MedCAT linker,
-applies the validated post-linker stages, and records a final manifest. See
-[`docs/deployment.md`](docs/deployment.md) for details.
-
-## Notes
-
-- The code treats MedCAT as a candidate linker, not as the final labeler.
-- The final profile uses the licensed MedCAT CDB as a conservative
-  exact-match dictionary for disease anchors; it is not a substitute for the
-  schema-aware assertion and strict-pair gates.
-- The optional specificity gate is a final candidate-quality filter for broad
-  disease anchors that are poor strict-pair training events.
-- The final profile's measurement stage recovers common lab/vital aliases and keeps
-  numeric value/unit fields in the same candidate JSONL schema.
-- The strict training view uses UMLS-normalized CUI IDs when a licensed
-  SNOMED/UMLS crosswalk is available.
-- Numeric lab/vital mentions are routed through value parsing instead of being
-  reduced to plain present/absent assertions.
-- Family/social context is preserved in the schema so it can be included or
-  excluded by downstream training views.
+The old run_harvard_default.py remains for compatibility. New runs use the
+neutral run_release.py entry point and its final output variant.

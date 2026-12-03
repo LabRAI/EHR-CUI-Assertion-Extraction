@@ -1,5 +1,9 @@
 # Harvard Default Handoff
 
+Historical compatibility guide. For release v2026.12.01, use
+[HANDOFF.md](../HANDOFF.md) and scripts/run_release.py. The measurements below
+belong to historical synthetic regression, not new private-site results.
+
 This is the fixed extraction release for the second-round Harvard evaluation.
 There is one entry point and one run; no extra tuning is required.
 
