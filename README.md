@@ -9,6 +9,8 @@ GPU, external LLM, automatic adaptation or second model-review pass.
 
 **Start with [HANDOFF.md](HANDOFF.md).** See [release validation](docs/release_validation.md)
 for the distinction between software checks and clinical performance.
+For project history, implementation rationale and research continuation, read the
+[project handoff (Chinese)](EHR_PROJECT_HANDOFF.md).
 
 Publication checks: 58 tests passed and 47,289 frozen-source assertion comparisons
 had no differences. This is not a new full-pipeline clinical accuracy result.
@@ -70,6 +72,7 @@ facts. Read HANDOFF.md before counting entities. Existing runs are not overwritt
 ## Handoff Files
 
 - [HANDOFF.md](HANDOFF.md): setup, one-run command, outputs and troubleshooting.
+- [EHR_PROJECT_HANDOFF.md](EHR_PROJECT_HANDOFF.md): project history, design, evaluation limits and next steps (Chinese; public edition).
 - [RELEASE.json](RELEASE.json): version and default-policy contract.
 - [docs/release_validation.md](docs/release_validation.md): evidence and limits.
 - [docs/maintainer_handoff.md](docs/maintainer_handoff.md): continuation notes for developers/Codex.
